@@ -30,7 +30,31 @@ Item {
   // Set by the panel while it is open, to poll activity quickly.
   property bool watching: false
 
+  // Sync tasks (see rclone-mounts.sh, "Sync tasks"), each with its last
+  // result (state), next run (epoch seconds) and live progress.
+  property var syncs: []
+  property bool syncsLoaded: false
+  // Task currently being saved, run, paused or removed ("" when idle), or
+  // "*preview*" / "*pick*".
+  property string busySync: ""
+  // Last dry run of the task form: {task, copies, deletes, bytes}, or null.
+  property var preview: null
+
   readonly property bool busy: actionProcess.running
+  readonly property bool syncBusy: syncProcess.running
+  readonly property bool showSyncs: setting("showSyncs", true) === true
+  readonly property var syncModes: ["bisync", "sync", "copy"]
+  readonly property int runningSyncs: {
+    var n = 0
+    for (var i = 0; i < syncs.length; i++) if (syncs[i].active) n++
+    return n
+  }
+  // Tasks whose last run needs a look: failed, stopped by a safety check, locked.
+  readonly property int troubledSyncs: {
+    var n = 0
+    for (var i = 0; i < syncs.length; i++) if (!syncs[i].active && syncNeedsAttention(syncs[i])) n++
+    return n
+  }
   readonly property bool refreshing: statusProcess.running
   readonly property bool rcloneMissing: issues.indexOf("rcloneMissing") !== -1
   readonly property bool fuseMissing: issues.indexOf("fuseMissing") !== -1
@@ -60,6 +84,7 @@ Item {
   readonly property string defaultMode: validMode(setting("defaultMode", "full")) ? String(setting("defaultMode", "full")) : "full"
 
   signal actionFinished(bool ok, string action, string name)
+  signal syncActionFinished(bool ok, string action, string name, var reply)
 
   function setting(name, fallback) {
     var value = settings ? settings[name] : undefined
@@ -242,12 +267,145 @@ Item {
     runAction(["bash", helperPath, "forget"], "*forget*")
   }
 
+  // --- Sync tasks ------------------------------------------------------------
+
+  function validSyncName(name) {
+    return /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,47}$/.test(String(name || ""))
+  }
+
+  function syncNeedsAttention(t) {
+    var st = t && t.state ? t.state.status : ""
+    return ["failed", "needsReview", "needsResync", "locked", "interrupted"].indexOf(st) !== -1
+  }
+
+  function refreshSyncs() {
+    if (syncsProcess.running || !showSyncs) return
+    syncsProcess.command = ["bash", helperPath, "syncs"]
+    syncsProcess.running = true
+  }
+
+  function epoch(value) {
+    var n = Number(value)
+    return isFinite(n) && n > 0 && n < 1e11 ? Math.floor(n) : 0
+  }
+
+  function cleanSyncState(s) {
+    if (!s || typeof s !== "object") return null
+    var statuses = ["running", "ok", "conflicts", "failed", "needsReview", "needsResync", "locked", "interrupted"]
+    var status = String(s.status || "")
+    if (statuses.indexOf(status) === -1) return null
+    return {
+      status: status,
+      started: epoch(s.started),
+      finished: epoch(s.finished),
+      error: String(s.error || "").replace(/\s+/g, " ").trim().substring(0, 200),
+      conflicts: Math.floor(count(s.conflicts)),
+      transfers: Math.floor(count(s.transfers)),
+      deletes: Math.floor(count(s.deletes)),
+      bytes: count(s.bytes)
+    }
+  }
+
+  function cleanProgress(p) {
+    if (!p || typeof p !== "object") return null
+    var total = count(p.totalBytes)
+    return {
+      bytes: total > 0 ? Math.min(count(p.bytes), total) : count(p.bytes),
+      totalBytes: total,
+      transfers: Math.floor(count(p.transfers)),
+      totalTransfers: Math.floor(count(p.totalTransfers)),
+      speed: count(p.speed),
+      eta: p.eta === null || p.eta === undefined ? -1 : count(p.eta),
+      current: String(p.current || "").substring(0, 200)
+    }
+  }
+
+  function applySyncs(raw) {
+    var obj = parse(raw)
+    if (!obj || obj.ok !== true || !Array.isArray(obj.syncs)) return
+    var list = obj.syncs.slice(0, 100)
+    var clean = []
+    for (var i = 0; i < list.length; i++) {
+      var t = list[i]
+      if (!t || !validSyncName(t.name) || !validName(t.remote)) continue
+      var mode = String(t.mode || "")
+      if (syncModes.indexOf(mode) === -1) continue
+      var excludes = Array.isArray(t.excludes) ? t.excludes.slice(0, 50).map(function(e) { return String(e).substring(0, 200) }) : []
+      clean.push({
+        name: String(t.name),
+        local: String(t.local || "").substring(0, 1024),
+        remote: String(t.remote),
+        path: String(t.path || "").substring(0, 1024),
+        mode: mode,
+        schedule: t.schedule === "manual" ? "manual" : "timer",
+        interval: /^[1-9][0-9]{0,3}(min|h|d)$/.test(String(t.interval || "")) ? String(t.interval) : "15min",
+        excludes: excludes,
+        paused: t.paused === true,
+        active: t.active === true,
+        resyncPending: t.resyncPending === true,
+        next: epoch(t.next),
+        state: cleanSyncState(t.state),
+        progress: t.active === true ? cleanProgress(t.progress) : null
+      })
+    }
+    syncs = clean
+    syncsLoaded = true
+  }
+
+  function syncByName(name) {
+    for (var i = 0; i < syncs.length; i++) if (syncs[i].name === name) return syncs[i]
+    return null
+  }
+
+  function runSyncAction(args, name) {
+    if (syncProcess.running) return
+    clearError()
+    busySync = name
+    syncProcess.actionName = args[0]
+    syncProcess.command = ["bash", helperPath].concat(args)
+    syncProcess.running = true
+  }
+
+  // task: {name, local, remote, path, mode, schedule, interval, excludes, paused}
+  function previewSync(task) {
+    preview = null
+    runSyncAction(["sync-preview", readOnlyRemotes, excludedRemotes, JSON.stringify(task)], "*preview*")
+  }
+
+  function saveSync(task, previous) {
+    runSyncAction(["sync-save", readOnlyRemotes, excludedRemotes, JSON.stringify(task), previous || ""], task.name)
+  }
+
+  function runSync(name, flag) {
+    if (!validSyncName(name)) return
+    var args = ["sync-run", name]
+    if (flag === "resync" || flag === "force") args.push(flag)
+    runSyncAction(args, name)
+  }
+
+  function stopSync(name) { if (validSyncName(name)) runSyncAction(["sync-stop", name], name) }
+  function setSyncPaused(name, paused) { if (validSyncName(name)) runSyncAction([paused ? "sync-pause" : "sync-resume", name], name) }
+  function removeSync(name) { if (validSyncName(name)) runSyncAction(["sync-remove", name], name) }
+  function pickFolder(start) { runSyncAction(["pick-folder", String(start || "").substring(0, 1024)], "*pick*") }
+
+  function openSyncFolder(t) {
+    if (!t || !t.local) return
+    Quickshell.execDetached(["xdg-open", t.local])
+  }
+
+  function openSyncLog(t) {
+    if (!t || !validSyncName(t.name)) return
+    var stateHome = Quickshell.env("XDG_STATE_HOME") || (Quickshell.env("HOME") + "/.local/state")
+    Quickshell.execDetached(["xdg-open", stateHome + "/rclone-mounter/syncs/" + t.name + ".log"])
+  }
+
   function openFolder(remote) {
     if (!remote || !remote.mounted || !remote.path) return
     Quickshell.execDetached(["xdg-open", remote.path])
   }
 
-  onSettingsChanged: Qt.callLater(refresh)
+  onSettingsChanged: { Qt.callLater(refresh); Qt.callLater(refreshSyncs) }
+  onWatchingChanged: if (watching) refreshSyncs()
 
   Timer {
     interval: root.refreshIntervalSec * 1000
@@ -263,6 +421,42 @@ Item {
     repeat: true
     running: root.mountedCount > 0 && (root.uploading || root.watching)
     onTriggered: root.refreshActivity()
+  }
+
+  Timer {
+    interval: root.runningSyncs > 0 || root.watching ? 2000 : root.refreshIntervalSec * 1000
+    repeat: true
+    running: root.showSyncs
+    triggeredOnStart: true
+    onTriggered: root.refreshSyncs()
+  }
+
+  Process {
+    id: syncsProcess
+    running: false
+    command: []
+    stdout: StdioCollector { id: syncsOut; waitForEnd: true }
+    onExited: function(exitCode) { if (exitCode === 0) root.applySyncs(syncsOut.text) }
+  }
+
+  Process {
+    id: syncProcess
+    property string actionName: ""
+    running: false
+    command: []
+    stdout: StdioCollector { id: syncOut; waitForEnd: true }
+    onExited: function(exitCode) {
+      var obj = root.parse(syncOut.text)
+      var name = root.busySync
+      var ok = obj !== null && obj.ok === true
+      if (!ok && !(obj && obj.error === "cancelled")) root.setError(obj ? obj.error : "commandFailed", obj ? obj.detail : "")
+      if (ok && syncProcess.actionName === "sync-preview")
+        root.preview = { task: obj.task, copies: Math.floor(root.count(obj.copies)),
+                         deletes: Math.floor(root.count(obj.deletes)), bytes: root.count(obj.bytes) }
+      root.busySync = ""
+      root.syncActionFinished(ok, syncProcess.actionName, name, ok ? obj : null)
+      root.refreshSyncs()
+    }
   }
 
   Process {

@@ -14,6 +14,7 @@ Panel {
 
   readonly property Item panelFlick: panel.loadedContent ? panel.loadedContent.panelFlick : null
   readonly property Item remoteColumn: panel.loadedContent ? panel.loadedContent.remoteColumn : null
+  readonly property Item syncColumn: panel.loadedContent ? panel.loadedContent.syncColumn : null
 
   property bool cursorActive: false
   property int cursorPos: 0
@@ -23,6 +24,31 @@ Panel {
   property bool forgetArmed: false
   readonly property bool showForget: rclone.keyringStored && !rclone.blocked
 
+  // Sync tasks: the section, its form, and two-step removal.
+  readonly property bool showSyncSection: showMain && rclone.showSyncs
+  property bool editing: false
+  property string editPrevious: ""        // name of the task being edited, "" for a new one
+  property string fName: ""
+  property string fLocal: ""
+  property string fRemote: ""
+  property string fPath: ""
+  property string fMode: "bisync"
+  property string fSchedule: "timer"
+  property string fInterval: "15min"
+  property string fExcludes: ""
+  property bool fPaused: false
+  // The form values the last dry run was made with; saving needs a fresh one.
+  property string previewKey: ""
+  property string removeArmed: ""
+  readonly property var schedules: ["timer", "manual"]
+  readonly property var syncRemotes: rclone.remotes.filter(function(r) { return !r.forcedReadOnly })
+  readonly property var formTask: ({
+    name: fName.trim(), local: fLocal.trim(), remote: fRemote, path: fPath.trim(),
+    mode: fMode, schedule: fSchedule, interval: fInterval.trim(), paused: fPaused,
+    excludes: fExcludes.split(",").map(function(e) { return e.trim() }).filter(function(e) { return e !== "" })
+  })
+  readonly property bool previewFresh: rclone.preview !== null && previewKey === JSON.stringify(formTask)
+
   readonly property var modes: ["full", "writes", "read-only"]
   readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
   readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
@@ -30,7 +56,7 @@ Panel {
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
   readonly property bool showCount: setting("showCount", true) === true
   readonly property bool showMain: rclone.loaded && !rclone.blocked && !rclone.locked
-  readonly property bool hasAlert: rclone.blocked || rclone.fuseMissing
+  readonly property bool hasAlert: rclone.blocked || rclone.fuseMissing || rclone.troubledSyncs > 0
 
   // Nerd Font (Material Design) glyphs.
   readonly property string glyphCloud: String.fromCodePoint(0xF0163)      // cloud-outline
@@ -43,6 +69,17 @@ Panel {
   readonly property string glyphCog: String.fromCodePoint(0xF0493)        // cog
   readonly property string glyphKeyOff: String.fromCodePoint(0xF0B76)     // key-remove
   readonly property string glyphUpload: String.fromCodePoint(0xF0167)     // cloud-upload
+  readonly property string glyphSync: String.fromCodePoint(0xF04E6)       // sync
+  readonly property string glyphSyncAlert: String.fromCodePoint(0xF04E7)  // sync-alert
+  readonly property string glyphFolderSync: String.fromCodePoint(0xF0D0B) // folder-sync
+  readonly property string glyphPlay: String.fromCodePoint(0xF040A)       // play
+  readonly property string glyphStop: String.fromCodePoint(0xF04DB)       // stop
+  readonly property string glyphPause: String.fromCodePoint(0xF03E4)      // pause
+  readonly property string glyphPencil: String.fromCodePoint(0xF03EB)     // pencil
+  readonly property string glyphPlus: String.fromCodePoint(0xF0415)       // plus
+  readonly property string glyphTrash: String.fromCodePoint(0xF0A7A)      // trash-can-outline
+  readonly property string glyphRestore: String.fromCodePoint(0xF099B)    // restore
+  readonly property string glyphLog: String.fromCodePoint(0xF0969)        // folder-search-outline
   readonly property color accent: Commons.Color.accent
 
   // English by default; the Omarchy language, else the system locale, when a
@@ -93,6 +130,10 @@ Panel {
     if (showMain) {
       t.push({ section: "mode", index: 0 })
       for (var j = 0; j < rclone.remotes.length; j++) t.push({ section: "remotes", index: j })
+    }
+    if (showSyncSection && !editing) {
+      t.push({ section: "syncAdd", index: 0 })
+      for (var s = 0; s < rclone.syncs.length; s++) t.push({ section: "syncs", index: s })
     }
     if (showForget) t.push({ section: "forget", index: 0 })
     return t
@@ -231,6 +272,148 @@ Panel {
     else if (c.section === "mode") cycleMode(1)
     else if (c.section === "remotes") rclone.toggle(rclone.remotes[c.index], mode)
     else if (c.section === "forget") forgetPressed()
+    else if (c.section === "syncAdd") startNewSync()
+    else if (c.section === "syncs") runOrStop(rclone.syncs[c.index])
+  }
+
+  // --- Sync tasks ----------------------------------------------------------
+
+  function selectedSync() {
+    if (!cursorTarget || cursorTarget.section !== "syncs") return null
+    return rclone.syncs[cursorTarget.index] || null
+  }
+
+  function startNewSync() {
+    if (rclone.syncBusy) return
+    editPrevious = ""
+    fName = ""; fLocal = ""; fPath = ""; fExcludes = ""
+    fRemote = syncRemotes.length > 0 ? syncRemotes[0].name : ""
+    fMode = "bisync"; fSchedule = "timer"; fInterval = "15min"; fPaused = false
+    previewKey = ""
+    rclone.preview = null
+    rclone.clearError()
+    editing = true
+  }
+
+  function startEditSync(t) {
+    if (!t || rclone.syncBusy) return
+    editPrevious = t.name
+    fName = t.name; fLocal = t.local; fRemote = t.remote; fPath = t.path
+    fMode = t.mode; fSchedule = t.schedule; fInterval = t.interval; fPaused = t.paused
+    fExcludes = t.excludes.join(", ")
+    previewKey = ""
+    rclone.preview = null
+    rclone.clearError()
+    editing = true
+  }
+
+  function cancelEdit() {
+    editing = false
+    rclone.preview = null
+    rclone.clearError()
+    Qt.callLater(function() { if (panel.loadedContent) panel.loadedContent.forceActiveFocus() })
+  }
+
+  function checkSync() {
+    previewKey = JSON.stringify(formTask)
+    rclone.previewSync(formTask)
+  }
+
+  function saveSync() {
+    if (!previewFresh) return
+    rclone.saveSync(formTask, editPrevious)
+  }
+
+  function runOrStop(t) {
+    if (!t || rclone.syncBusy) return
+    if (t.active) rclone.stopSync(t.name)
+    else rclone.runSync(t.name, "")
+  }
+
+  // First press arms, second press (within 4 s) removes the task.
+  function removePressed(t) {
+    if (!t || rclone.syncBusy) return
+    if (removeArmed !== t.name) { removeArmed = t.name; removeDisarm.restart(); return }
+    removeArmed = ""
+    removeDisarm.stop()
+    rclone.removeSync(t.name)
+  }
+
+  function syncModeLabel(m) { return strings.t("syncMode." + m) }
+
+  function syncArrow(t) {
+    return t.mode === "bisync" ? "⇄" : "→"
+  }
+
+  function syncTarget(t) {
+    return t.remote + ":" + t.path
+  }
+
+  function homeShort(path) {
+    var home = Quickshell.env("HOME") || ""
+    return home !== "" && (path === home || path.indexOf(home + "/") === 0) ? "~" + path.substring(home.length) : path
+  }
+
+  function formatWhen(epochSec) {
+    if (!epochSec) return ""
+    var d = new Date(epochSec * 1000)
+    var now = new Date()
+    var loc = Qt.locale(Commons.I18n.formatLocale)
+    var sameDay = d.toDateString() === now.toDateString()
+    return sameDay ? d.toLocaleTimeString(loc, Locale.ShortFormat) : d.toLocaleString(loc, Locale.ShortFormat)
+  }
+
+  // "Every 15 minutes", "Every hour"…
+  function everyLabel(iv) {
+    var m = /^([0-9]+)(min|h|d)$/.exec(iv)
+    if (!m) return iv
+    var n = parseInt(m[1], 10)
+    return strings.tn("every." + m[2], n).arg(Commons.I18n.formatNumber(n))
+  }
+
+  // Second line of a task: mode · last result.
+  function syncStatusText(t) {
+    if (rclone.busySync === t.name) return strings.t("sync.working")
+    var parts = [syncModeLabel(t.mode)]
+    var st = t.state
+    if (t.active) parts.push(strings.t("sync.running"))
+    else if (!st) parts.push(t.resyncPending ? strings.t("sync.firstRunPending") : strings.t("sync.neverRun"))
+    else {
+      var when = formatWhen(st.finished || st.started)
+      if (st.status === "ok") parts.push(strings.t("sync.lastOk").arg(when))
+      else if (st.status === "conflicts") parts.push(strings.tn("sync.lastConflicts", st.conflicts).arg(Commons.I18n.formatNumber(st.conflicts)).arg(when))
+      else parts.push(strings.t("syncStatus." + st.status).arg(when))
+    }
+    return parts.join(" · ")
+  }
+
+  // Third line: when it runs next.
+  function syncScheduleText(t) {
+    if (t.schedule === "manual") return strings.t("sync.onDemand")
+    if (t.paused) return strings.t("sync.paused").arg(everyLabel(t.interval))
+    var every = everyLabel(t.interval)
+    return t.next ? every + " · " + strings.t("sync.next").arg(formatWhen(t.next)) : every
+  }
+
+  function syncProgressText(p) {
+    if (!p) return ""
+    var parts = []
+    if (p.totalTransfers > 0) parts.push(strings.t("sync.files").arg(Commons.I18n.formatNumber(p.transfers)).arg(Commons.I18n.formatNumber(p.totalTransfers)))
+    if (p.totalBytes > 0) parts.push(strings.t("remote.uploadProgress").arg(formatBytes(p.bytes)).arg(formatBytes(p.totalBytes)))
+    if (p.speed > 0) parts.push(strings.t("units.perSecond").arg(formatBytes(p.speed)))
+    if (p.eta > 0) parts.push(strings.t("remote.eta").arg(formatDuration(p.eta)))
+    return parts.length > 0 ? parts.join(" · ") : strings.t("sync.checking")
+  }
+
+  function previewText() {
+    var pv = rclone.preview
+    if (!pv) return ""
+    if (pv.copies === 0 && pv.deletes === 0) return strings.t("form.previewNothing")
+    var text = strings.tn("form.previewCopies", pv.copies).arg(Commons.I18n.formatNumber(pv.copies)).arg(formatBytes(pv.bytes))
+    if (pv.deletes > 0) text += " " + strings.tn("form.previewDeletes", pv.deletes).arg(Commons.I18n.formatNumber(pv.deletes))
+    if (fMode === "bisync" && editPrevious === "") text += " " + strings.t("form.previewBisync")
+    if (fMode === "sync" && pv.deletes > 0) text += " " + strings.t("form.previewArchive")
+    return text
   }
 
   // First press arms, second press (within 4 s) deletes the password.
@@ -245,11 +428,10 @@ Panel {
   function scrollCursorIntoView() {
     if (!panelFlick) return
     var c = cursorTarget
-    if (!c || c.section !== "remotes") {
-      if (c && c.section !== "remotes") panelFlick.contentY = 0
-      return
-    }
-    var item = remoteColumn ? remoteColumn.children[c.index] : null
+    var item = null
+    if (c && c.section === "remotes") item = remoteColumn ? remoteColumn.children[c.index] : null
+    else if (c && c.section === "syncs") item = syncColumn ? syncColumn.children[c.index] : null
+    else if (c && c.section !== "syncAdd") { panelFlick.contentY = 0; return }
     if (!item) return
     Qt.callLater(function() {
       var margin = Style.space(6)
@@ -267,6 +449,8 @@ Panel {
 
   onOpenedChanged: if (opened) {
     forgetArmed = false
+    removeArmed = ""
+    editing = false
     cursorActive = false
     cursorPos = 0
     if (panelFlick) panelFlick.contentY = 0
@@ -279,6 +463,28 @@ Panel {
     id: rclone
     settings: root.settings
     watching: root.opened
+  }
+
+  Timer {
+    id: removeDisarm
+    interval: 4000
+    onTriggered: root.removeArmed = ""
+  }
+
+  Connections {
+    target: rclone
+    function onSyncActionFinished(ok, action, name, reply) {
+      if (!ok) return
+      if (action === "pick-folder" && reply && typeof reply.path === "string") root.fLocal = reply.path.substring(0, 1024)
+      if (action === "sync-save") {
+        var isNew = root.editPrevious === ""
+        root.editing = false
+        rclone.preview = null
+        // The first run of a new task starts right away.
+        if (isNew && reply && reply.task && rclone.validSyncName(reply.task.name)) rclone.runSync(reply.task.name, "")
+        Qt.callLater(function() { if (panel.loadedContent) panel.loadedContent.forceActiveFocus() })
+      }
+    }
   }
 
   Timer {
@@ -298,6 +504,17 @@ Panel {
     function mount(name: string, mode: string): string { rclone.mount(name, mode); return "ok" }
     function unmount(name: string): string { rclone.unmount(name); return "ok" }
     function forget(): string { rclone.forgetPassword(); return "ok" }
+    function syncRun(name: string): string { rclone.runSync(name, ""); return "ok" }
+    function syncStop(name: string): string { rclone.stopSync(name); return "ok" }
+    function syncs(): string {
+      var out = []
+      for (var i = 0; i < rclone.syncs.length; i++) {
+        var t = rclone.syncs[i]
+        out.push([t.name, t.mode, t.schedule === "manual" ? "manual" : (t.paused ? "paused" : "every " + t.interval),
+                  t.active ? "running" : (t.state ? t.state.status : "never")].join("\t"))
+      }
+      return out.join("\n")
+    }
     function status(): string {
       var out = []
       for (var k = 0; k < rclone.issues.length; k++) out.push("issue\t" + rclone.issues[k])
@@ -319,12 +536,15 @@ Panel {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: rclone.uploading ? root.glyphUpload : rclone.mountedCount > 0 ? root.glyphCloudOn : root.glyphCloud
+    text: rclone.uploading ? root.glyphUpload
+      : rclone.runningSyncs > 0 ? root.glyphSync
+      : rclone.troubledSyncs > 0 ? root.glyphSyncAlert
+      : rclone.mountedCount > 0 ? root.glyphCloudOn : root.glyphCloud
     labelText: root.hasAlert ? "!"
       : rclone.locked ? ""
       : root.showCount && rclone.mountedCount > 0 ? Commons.I18n.formatNumber(rclone.mountedCount) : ""
     foreground: root.hasAlert ? (root.bar ? root.bar.urgent : Commons.Color.urgent)
-      : rclone.uploading ? root.accent
+      : rclone.uploading || rclone.runningSyncs > 0 ? root.accent
       : rclone.mountedCount > 0 ? root.barForeground : Qt.darker(root.barForeground, 1.55)
     onPressed: function(buttonCode) {
       if (buttonCode === Qt.RightButton) rclone.refresh()
@@ -340,12 +560,14 @@ Panel {
     open: root.opened
     focusTarget: panel.loadedContent
     contentWidth: panel.fittedContentWidth(Style.space(400))
-    contentHeight: panel.fittedContentHeight(panel.loadedContentHeight, Style.space(600))
+    contentHeight: panel.fittedContentHeight(panel.loadedContentHeight, Style.space(760))
 
     content: PanelKeyCatcher {
       id: keyCatcher
       property alias panelFlick: panelFlick
       property alias remoteColumn: remoteColumn
+      property alias syncColumn: syncColumn
+      blocked: root.editing
       implicitHeight: column.implicitHeight
       anchors.fill: parent
       onMoveRequested: function(dx, dy) {
@@ -358,11 +580,22 @@ Panel {
       onTextKey: function(t) {
         if (t === "r" || t === "R") rclone.refresh()
         else if (t === "m" || t === "M") root.cycleMode(1)
-        else if (t === "o" || t === "O") rclone.openFolder(root.selectedRemote())
+        else if (t === "o" || t === "O") {
+          if (root.selectedSync()) rclone.openSyncFolder(root.selectedSync())
+          else rclone.openFolder(root.selectedRemote())
+        }
         else if (t === "u" || t === "U") { if (rclone.locked) rclone.unlock() }
         else if (t === "f" || t === "F") { if (root.showForget) { root.setCursor("forget", 0); root.forgetPressed() } }
         else if (t === "c" || t === "C") { if (rclone.noConfig || rclone.issues.indexOf("noRemotes") !== -1) root.runAlertAction("configure") }
+        else if (t === "n" || t === "N") { if (root.showSyncSection) root.startNewSync() }
+        else if (t === "s" || t === "S") root.runOrStop(root.selectedSync())
+        else if (t === "p" || t === "P") {
+          var ps = root.selectedSync()
+          if (ps && ps.schedule === "timer" && !rclone.syncBusy) rclone.setSyncPaused(ps.name, !ps.paused)
+        }
+        else if (t === "e" || t === "E") root.startEditSync(root.selectedSync())
       }
+      onDeleteRequested: root.removePressed(root.selectedSync())
 
       Flickable {
         id: panelFlick
@@ -429,7 +662,7 @@ Panel {
 
           Text {
             textFormat: Text.PlainText
-            visible: text !== ""
+            visible: text !== "" && !root.editing
             width: parent.width
             text: root.errorText()
             color: root.urgent
@@ -516,6 +749,74 @@ Panel {
                   required property int index
                   width: remoteColumn.width
                   remote: modelData
+                  rowIndex: index
+                }
+              }
+            }
+          }
+
+          PanelSeparator {
+            visible: root.showSyncSection
+            foreground: root.foreground
+          }
+
+          Column {
+            visible: root.showSyncSection
+            width: parent.width
+            spacing: Style.space(10)
+
+            RowLayout {
+              width: parent.width
+              spacing: Style.space(8)
+              PanelSectionHeader {
+                Layout.fillWidth: true
+                text: strings.t("syncs.header")
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+              }
+              PanelActionButton {
+                visible: !root.editing
+                iconText: root.glyphPlus
+                tooltipText: strings.t("syncs.add")
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                hasCursor: root.cursorIs("syncAdd", 0)
+                enabled: !rclone.syncBusy
+                Layout.alignment: Qt.AlignVCenter
+                onHovered: function(on) { if (on) root.setCursor("syncAdd", 0) }
+                onClicked: root.startNewSync()
+              }
+            }
+
+            Text {
+              visible: !root.editing && rclone.syncsLoaded && rclone.syncs.length === 0
+              width: parent.width
+              text: strings.t("syncs.empty")
+              textFormat: Text.PlainText
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+            }
+
+            SyncForm {
+              visible: root.editing
+              width: parent.width
+            }
+
+            Column {
+              id: syncColumn
+              visible: !root.editing
+              width: parent.width
+              spacing: Style.space(6)
+
+              Repeater {
+                model: rclone.syncs
+                SyncRow {
+                  required property var modelData
+                  required property int index
+                  width: syncColumn.width
+                  task: modelData
                   rowIndex: index
                 }
               }
@@ -840,6 +1141,389 @@ Panel {
             : strings.t("remote.mountWith").arg(root.modeLabel(row.remote && row.remote.forcedReadOnly ? "read-only" : root.mode))
           fontFamily: root.fontFamily
         }
+      }
+    }
+  }
+
+  component PlainText: Text {
+    textFormat: Text.PlainText
+    color: root.foreground
+    font.family: root.fontFamily
+    font.pixelSize: Style.font.body
+  }
+
+  component FieldLabel: Text {
+    textFormat: Text.PlainText
+    color: root.dim
+    font.family: root.fontFamily
+    font.pixelSize: Style.font.caption
+    width: parent ? parent.width : implicitWidth
+    wrapMode: Text.WordWrap
+  }
+
+  component SyncForm: Column {
+    id: form
+    spacing: Style.space(6)
+
+    Keys.onEscapePressed: function(event) { root.cancelEdit(); event.accepted = true }
+
+    FieldLabel { text: strings.t("form.name") }
+    TextField {
+      id: nameField
+      width: parent.width
+      text: root.fName
+      placeholderText: strings.t("form.namePlaceholder")
+      maximumLength: 48
+      foreground: root.foreground
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.body
+      onTextEdited: root.fName = text
+      onVisibleChanged: if (visible) forceActiveFocus()
+      Keys.onEscapePressed: function(event) { root.cancelEdit(); event.accepted = true }
+    }
+
+    FieldLabel { text: strings.t("form.local") }
+    RowLayout {
+      width: parent.width
+      spacing: Style.space(6)
+      TextField {
+        Layout.fillWidth: true
+        text: root.fLocal
+        placeholderText: "~/Documents/Notes"
+        maximumLength: 1024
+        foreground: root.foreground
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.body
+        onTextEdited: root.fLocal = text
+        Keys.onEscapePressed: function(event) { root.cancelEdit(); event.accepted = true }
+      }
+      PanelActionButton {
+        iconText: root.glyphFolder
+        tooltipText: strings.t("form.browse")
+        foreground: root.foreground
+        fontFamily: root.fontFamily
+        enabled: !rclone.syncBusy
+        onClicked: rclone.pickFolder(root.fLocal)
+      }
+    }
+
+    FieldLabel { text: strings.t("form.remote") }
+    RowLayout {
+      width: parent.width
+      spacing: Style.space(6)
+      Dropdown {
+        showLabel: false
+        Layout.preferredWidth: Style.space(130)
+        options: root.syncRemotes.map(function(r) { return r.name })
+        value: root.fRemote
+        fontFamily: root.fontFamily
+        onChanged: function(v) { root.fRemote = v }
+      }
+      PlainText { text: ":"; color: root.dim }
+      TextField {
+        Layout.fillWidth: true
+        text: root.fPath
+        placeholderText: strings.t("form.pathPlaceholder")
+        maximumLength: 1024
+        foreground: root.foreground
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.body
+        onTextEdited: root.fPath = text
+        Keys.onEscapePressed: function(event) { root.cancelEdit(); event.accepted = true }
+      }
+    }
+
+    FieldLabel { text: strings.t("form.mode") }
+    ButtonGroup {
+      options: rclone.syncModes.map(function(m) { return { value: m, label: root.syncModeLabel(m) } })
+      value: root.fMode
+      foreground: root.foreground
+      fontFamily: root.fontFamily
+      onChanged: function(v) { root.fMode = v }
+    }
+    FieldLabel { text: strings.t("syncModeHelp." + root.fMode) }
+
+    FieldLabel { text: strings.t("form.schedule") }
+    RowLayout {
+      width: parent.width
+      spacing: Style.space(8)
+      ButtonGroup {
+        options: root.schedules.map(function(m) { return { value: m, label: strings.t("schedule." + m) } })
+        value: root.fSchedule
+        foreground: root.foreground
+        fontFamily: root.fontFamily
+        onChanged: function(v) { root.fSchedule = v }
+      }
+      TextField {
+        visible: root.fSchedule === "timer"
+        Layout.preferredWidth: Style.space(90)
+        text: root.fInterval
+        placeholderText: "15min"
+        maximumLength: 8
+        foreground: root.foreground
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.body
+        onTextEdited: root.fInterval = text
+        Keys.onEscapePressed: function(event) { root.cancelEdit(); event.accepted = true }
+      }
+    }
+    FieldLabel { text: root.fSchedule === "timer" ? strings.t("form.intervalHelp") : strings.t("form.manualHelp") }
+
+    FieldLabel { text: strings.t("form.excludes") }
+    TextField {
+      width: parent.width
+      text: root.fExcludes
+      placeholderText: "*.tmp, .git/**"
+      maximumLength: 2000
+      foreground: root.foreground
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.body
+      onTextEdited: root.fExcludes = text
+      Keys.onEscapePressed: function(event) { root.cancelEdit(); event.accepted = true }
+    }
+
+    Text {
+      visible: text !== ""
+      width: parent.width
+      textFormat: Text.PlainText
+      text: rclone.busySync === "*preview*" ? strings.t("form.checking") : root.previewFresh ? root.previewText() : ""
+      color: root.accent
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      wrapMode: Text.WordWrap
+    }
+
+    Text {
+      visible: text !== ""
+      width: parent.width
+      textFormat: Text.PlainText
+      text: root.errorText()
+      color: root.urgent
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      wrapMode: Text.WordWrap
+    }
+
+    RowLayout {
+      width: parent.width
+      spacing: Style.space(6)
+      Item { Layout.fillWidth: true }
+      Button {
+        text: strings.t("form.cancel")
+        foreground: root.foreground
+        fontFamily: root.fontFamily
+        onClicked: root.cancelEdit()
+      }
+      Button {
+        text: strings.t("form.check")
+        foreground: root.foreground
+        fontFamily: root.fontFamily
+        bordered: !root.previewFresh
+        enabled: !rclone.syncBusy && root.fName.trim() !== "" && root.fLocal.trim() !== "" && root.fRemote !== ""
+        onClicked: root.checkSync()
+      }
+      Button {
+        text: root.editPrevious === "" ? strings.t("form.saveAndRun") : strings.t("form.save")
+        foreground: root.foreground
+        fontFamily: root.fontFamily
+        bordered: root.previewFresh
+        enabled: !rclone.syncBusy && root.previewFresh
+        onClicked: root.saveSync()
+      }
+    }
+  }
+
+  component SyncRow: CursorSurface {
+    id: srow
+    property var task: null
+    property int rowIndex: 0
+    readonly property bool attention: task !== null && !task.active && rclone.syncNeedsAttention(task)
+    readonly property bool canRecover: task !== null && task.state !== null && !task.active
+      && (task.state.status === "needsReview" || task.state.status === "needsResync")
+
+    hasCursor: root.cursorIs("syncs", rowIndex)
+    foreground: root.foreground
+    implicitHeight: srowLayout.implicitHeight + Style.spacing.rowPaddingX
+
+    MouseArea {
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onEntered: root.setCursor("syncs", srow.rowIndex)
+      onClicked: rclone.openSyncFolder(srow.task)
+    }
+
+    RowLayout {
+      id: srowLayout
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      anchors.leftMargin: Style.space(10)
+      anchors.rightMargin: Style.space(4)
+      spacing: Style.space(6)
+
+      Text {
+        textFormat: Text.PlainText
+        text: srow.attention ? root.glyphSyncAlert : srow.task && srow.task.active ? root.glyphSync : root.glyphFolderSync
+        color: srow.attention ? root.urgent : srow.task && srow.task.active ? root.accent : root.foreground
+        opacity: srow.task && (srow.task.paused && !srow.attention) ? 0.55 : 1.0
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.icon
+        Layout.alignment: Qt.AlignVCenter
+      }
+
+      ColumnLayout {
+        Layout.fillWidth: true
+        spacing: Style.space(1)
+        Text {
+          textFormat: Text.PlainText
+          Layout.fillWidth: true
+          text: srow.task ? srow.task.name : ""
+          color: root.foreground
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.body
+          elide: Text.ElideRight
+        }
+        Text {
+          textFormat: Text.PlainText
+          Layout.fillWidth: true
+          text: srow.task ? root.homeShort(srow.task.local) + " " + root.syncArrow(srow.task) + " " + root.syncTarget(srow.task) : ""
+          color: root.dim
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          elide: Text.ElideMiddle
+        }
+        Text {
+          textFormat: Text.PlainText
+          Layout.fillWidth: true
+          text: srow.task ? root.syncStatusText(srow.task) : ""
+          color: srow.attention ? root.urgent : root.dim
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.WordWrap
+        }
+        Text {
+          visible: srow.attention && srow.task.state.error !== ""
+          textFormat: Text.PlainText
+          Layout.fillWidth: true
+          text: srow.attention ? srow.task.state.error : ""
+          color: root.dim
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.WordWrap
+          maximumLineCount: 2
+          elide: Text.ElideRight
+        }
+        Text {
+          visible: srow.task !== null && !srow.task.active
+          textFormat: Text.PlainText
+          Layout.fillWidth: true
+          text: srow.task ? root.syncScheduleText(srow.task) : ""
+          color: root.dim
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.WordWrap
+        }
+        Text {
+          visible: srow.task !== null && srow.task.active
+          textFormat: Text.PlainText
+          Layout.fillWidth: true
+          text: srow.task ? root.syncProgressText(srow.task.progress) : ""
+          color: root.accent
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          elide: Text.ElideRight
+        }
+        Rectangle {
+          visible: srow.task !== null && srow.task.active && srow.task.progress !== null && srow.task.progress.totalBytes > 0
+          Layout.fillWidth: true
+          Layout.topMargin: Style.space(2)
+          implicitHeight: Style.space(3)
+          radius: height / 2
+          color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.15)
+          Rectangle {
+            width: srow.task && srow.task.progress && srow.task.progress.totalBytes > 0
+              ? parent.width * Math.min(1, srow.task.progress.bytes / srow.task.progress.totalBytes) : 0
+            height: parent.height
+            radius: parent.radius
+            color: root.accent
+            Behavior on width { NumberAnimation { duration: Style.duration(400) } }
+          }
+        }
+        Text {
+          visible: srow.task !== null && root.removeArmed === srow.task.name
+          textFormat: Text.PlainText
+          Layout.fillWidth: true
+          text: strings.t("sync.removeConfirm")
+          color: root.urgent
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.WordWrap
+        }
+      }
+
+      PanelActionButton {
+        visible: srow.canRecover
+        iconText: root.glyphRestore
+        tooltipText: srow.task && srow.task.state && srow.task.state.status === "needsReview"
+          ? strings.t("sync.force") : strings.t("sync.resync")
+        foreground: root.urgent
+        fontFamily: root.fontFamily
+        enabled: !rclone.syncBusy
+        Layout.alignment: Qt.AlignVCenter
+        onHovered: function(on) { if (on) root.setCursor("syncs", srow.rowIndex) }
+        onClicked: rclone.runSync(srow.task.name, srow.task.state.status === "needsReview" ? "force" : "resync")
+      }
+      PanelActionButton {
+        visible: srow.attention
+        iconText: root.glyphLog
+        tooltipText: strings.t("sync.log")
+        foreground: root.foreground
+        fontFamily: root.fontFamily
+        Layout.alignment: Qt.AlignVCenter
+        onHovered: function(on) { if (on) root.setCursor("syncs", srow.rowIndex) }
+        onClicked: rclone.openSyncLog(srow.task)
+      }
+      PanelActionButton {
+        iconText: srow.task && srow.task.active ? root.glyphStop : root.glyphPlay
+        tooltipText: srow.task && srow.task.active ? strings.t("sync.stop") : strings.t("sync.runNow")
+        foreground: root.foreground
+        fontFamily: root.fontFamily
+        enabled: !rclone.syncBusy
+        Layout.alignment: Qt.AlignVCenter
+        onHovered: function(on) { if (on) root.setCursor("syncs", srow.rowIndex) }
+        onClicked: root.runOrStop(srow.task)
+      }
+      PanelActionButton {
+        visible: srow.task !== null && srow.task.schedule === "timer" && !srow.canRecover
+        iconText: srow.task && srow.task.paused ? root.glyphSync : root.glyphPause
+        tooltipText: srow.task && srow.task.paused ? strings.t("sync.resume") : strings.t("sync.pause")
+        foreground: root.foreground
+        fontFamily: root.fontFamily
+        enabled: !rclone.syncBusy
+        Layout.alignment: Qt.AlignVCenter
+        onHovered: function(on) { if (on) root.setCursor("syncs", srow.rowIndex) }
+        onClicked: rclone.setSyncPaused(srow.task.name, !srow.task.paused)
+      }
+      PanelActionButton {
+        iconText: root.glyphPencil
+        tooltipText: strings.t("sync.edit")
+        foreground: root.foreground
+        fontFamily: root.fontFamily
+        enabled: !rclone.syncBusy && srow.task !== null && !srow.task.active
+        Layout.alignment: Qt.AlignVCenter
+        onHovered: function(on) { if (on) root.setCursor("syncs", srow.rowIndex) }
+        onClicked: root.startEditSync(srow.task)
+      }
+      PanelActionButton {
+        iconText: root.glyphTrash
+        tooltipText: strings.t("sync.remove")
+        foreground: srow.task && root.removeArmed === srow.task.name ? root.urgent : root.foreground
+        fontFamily: root.fontFamily
+        enabled: !rclone.syncBusy
+        Layout.alignment: Qt.AlignVCenter
+        onHovered: function(on) { if (on) root.setCursor("syncs", srow.rowIndex) }
+        onClicked: root.removePressed(srow.task)
       }
     }
   }

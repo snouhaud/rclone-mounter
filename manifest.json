@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "io.github.snouhaud.rclone-mounter",
   "name": "rclone mounter",
-  "version": "2.1.1",
+  "version": "2.2.0",
   "author": "Stéphane Nouhaud (snouhaud)",
   "license": "MIT",
-  "description": "List rclone remotes and mount or unmount them from the Omarchy bar, with full, streaming (writes) or read-only VFS cache modes.",
+  "description": "List rclone remotes and mount or unmount them from the Omarchy bar, with full, streaming (writes) or read-only VFS cache modes, and run sync tasks between local folders and remotes, scheduled or on demand.",
   "kinds": [
     "bar-widget"
   ],
@@ -14,7 +14,7 @@
   },
   "barWidget": {
     "displayName": "rclone mounter",
-    "description": "Mount and unmount rclone remotes, pick the VFS cache mode, and open mounted folders.",
+    "description": "Mount and unmount rclone remotes, pick the VFS cache mode, open mounted folders, and sync local folders with remotes.",
     "category": "Files",
     "allowMultiple": false,
     "defaultSection": "right",
@@ -25,7 +25,8 @@
       "excludedRemotes": "",
       "readOnlyRemotes": "",
       "openAfterMount": true,
-      "showCount": true
+      "showCount": true,
+      "showSyncs": true
     },
     "schema": [
       {
@@ -78,6 +79,13 @@
         "type": "boolean",
         "label": "Show the number of mounts in the bar",
         "defaultValue": true
+      },
+      {
+        "key": "showSyncs",
+        "type": "boolean",
+        "label": "Show sync tasks",
+        "defaultValue": true,
+        "description": "Two-way, mirror or copy tasks between a local folder and a remote, scheduled or on demand."
       }
     ]
   }

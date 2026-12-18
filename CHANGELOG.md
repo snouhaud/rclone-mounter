@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.2.0 — 2026-12-18
+
+- Sync tasks: keep a local folder in step with a folder of a remote, two-way (`rclone bisync`), mirror (`rclone sync`, replaced files kept in `.rclone-mounter-archive`) or copy, on a schedule or only on demand.
+- Each task runs as a systemd user service (`rclone-mounter-sync@<name>`), with a timer when scheduled; an encrypted config is unlocked with the keyring password.
+- A dry run checks a task before it is saved; a new two-way task starts with a resync that deletes nothing.
+- The panel shows each task's last result, next run and progress, with run/stop, pause, edit and remove; conflicts are kept as two copies, a run that would delete too many files stops and offers to run anyway or resync.
+- The bar icon shows a sync symbol while a task runs and `!` when one needs a look; new IPC calls `syncs`, `syncRun`, `syncStop`; new setting `showSyncs`.
+- The panel is now up to 760 px tall.
+
 ## 2.1.1 — 2026-11-15
 
 - Upload progress survives a missing socket: each mount gets its own remote-control socket, stale sockets of a remote are dropped when mounting, and when none answers the panel falls back to the VFS cache and shows the files and bytes still to upload.
