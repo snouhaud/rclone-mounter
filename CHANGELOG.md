@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.2.1 — 2026-12-24
+
+- Unmounting a remote no longer closes the desktop session: rclone inherited the `NOTIFY_SOCKET` of the Hyprland service and announced its own stop there, which systemd took for Hyprland stopping. Remotes mounted with an earlier version keep the problem until they are mounted again.
+
 ## 2.2.0 — 2026-12-18
 
 - Sync tasks: keep a local folder in step with a folder of a remote, two-way (`rclone bisync`), mirror (`rclone sync`, replaced files kept in `.rclone-mounter-archive`) or copy, on a schedule or only on demand.

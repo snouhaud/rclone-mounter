@@ -53,7 +53,7 @@ case "\$1 \$2" in
       core/pid) echo '{"pid":1}' ;;
       *) exit 1 ;;
     esac ;;
-  mount*) printf '%s\n' "\$@" >"$WORK/mount-args"; exit 1 ;;
+  mount*) printf '%s\n' "\$@" >"$WORK/mount-args"; printf '%s' "\${NOTIFY_SOCKET-unset}" >"$WORK/mount-notify"; exit 1 ;;
   *) exit 1 ;;
 esac
 FAKE
@@ -129,6 +129,13 @@ check "unknown mode is refused" '.error == "invalidMode"' "$(run bin-full mount 
 check "unknown remote is refused" '.error == "unknownRemote"' "$(run bin-full mount "$BASE" nope full '' 0)"
 check "unknown command is refused" '.error == "usage"' "$(run bin-full rm -rf /)"
 check "unmounting something not mounted is a no-op" '.ok and .already' "$(run bin-full unmount "$BASE" gdrive)"
+
+echo "session safety"
+# rclone sends STOPPING=1 to NOTIFY_SOCKET on unmount; with the socket of the
+# Hyprland service, that ends the desktop session.
+NOTIFY_SOCKET="$WORK/notify" run bin-full mount "$BASE" gdrive full '' 0 >/dev/null
+notify_seen=$(cat "$WORK/mount-notify" 2>/dev/null)
+[[ $notify_seen == unset ]] && ok "rclone mount does not inherit NOTIFY_SOCKET" || ko "rclone mount does not inherit NOTIFY_SOCKET" "got: ${notify_seen:-rclone mount not called}"
 
 echo "keyring password (forget)"
 make_bin bin-keyring rclone fusermount3 zenity

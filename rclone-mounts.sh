@@ -329,7 +329,9 @@ cmd_mount() {
 
   mkdir -p -- "$target" || json_error mountFailed "mkdir $target"
   local err
-  err=$(timeout 90 rclone mount "$name:" "$target" "${opts[@]}" 2>&1)
+  # Started from the shell, rclone inherits the NOTIFY_SOCKET of the Hyprland
+  # service. Its STOPPING=1 on unmount would make systemd end the whole session.
+  err=$(timeout 90 env -u NOTIFY_SOCKET rclone mount "$name:" "$target" "${opts[@]}" 2>&1)
 
   local i
   for i in 1 2 3 4 5 6 7 8 9 10; do

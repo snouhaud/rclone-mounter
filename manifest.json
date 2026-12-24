@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.snouhaud.rclone-mounter",
   "name": "rclone mounter",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "author": "Stéphane Nouhaud (snouhaud)",
   "license": "MIT",
   "description": "List rclone remotes and mount or unmount them from the Omarchy bar, with full, streaming (writes) or read-only VFS cache modes, and run sync tasks between local folders and remotes, scheduled or on demand.",
